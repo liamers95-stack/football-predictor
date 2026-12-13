@@ -15,6 +15,8 @@ from __future__ import annotations
 import logging
 import os
 import sys
+import threading
+import time
 from datetime import date
 from pathlib import Path
 
@@ -64,15 +66,61 @@ st.markdown(f"""<style>
 # Engine (cached across visits)
 # ======================================================================================
 
+@st.cache_resource
+def shared() -> dict:
+    """State shared by every visitor and every page reload: background downloads and
+    the data version (bumped after a download so the models refit)."""
+    return {"version": 0, "jobs": {}}
+
+
+SHARED = shared()
+
+
 @st.cache_resource(show_spinner="Fitting the models (about 10 seconds)...")
 def load_engine(version: int) -> dict:
     core.reload_all()
     return {k: v.data.mode for k, v in core.STATE.items()}
 
 
-if "version" not in st.session_state:
-    st.session_state.version = 0
-modes = load_engine(st.session_state.version)
+class _JobLog(logging.Handler):
+    """Copies pipeline log lines into the running job so the page can show progress."""
+    def __init__(self, job: dict):
+        super().__init__(level=logging.INFO)
+        self.job = job
+
+    def emit(self, record):
+        self.job["log"].append(f"{time.strftime('%H:%M:%S')} {record.getMessage()}"[:200])
+
+
+def _download(league_key: str, job: dict) -> None:
+    handler = _JobLog(job)
+    lg = logging.getLogger("engine")
+    lg.addHandler(handler)
+    lg.setLevel(logging.INFO)
+    try:
+        client = HttpClient(retries=1, timeout=20)
+        rep = Pipeline(client, seasons=default_seasons(4)).run([league_key])[league_key]
+        job["result"] = {"mode": rep.mode, "warnings": rep.warnings, "sources": rep.sources}
+        if rep.mode != "failed":
+            SHARED["version"] += 1
+    except Exception as exc:
+        job["result"] = {"mode": "failed", "warnings": [f"{type(exc).__name__}: {exc}"], "sources": {}}
+    finally:
+        lg.removeHandler(handler)
+        job["running"] = False
+        job["finished"] = time.time()
+
+
+def start_download(league_key: str) -> None:
+    job = SHARED["jobs"].get(league_key)
+    if job and job["running"]:
+        return
+    job = {"running": True, "started": time.time(), "log": [], "result": None, "finished": None}
+    SHARED["jobs"][league_key] = job
+    threading.Thread(target=_download, args=(league_key, job), daemon=True).start()
+
+
+modes = load_engine(SHARED["version"])
 
 
 def safe(fn, *args, **kw):
@@ -127,18 +175,25 @@ mode = modes.get(league, "sample")
 
 if mode == "sample":
     st.warning("Showing **sample data** (invented teams). Tap below to load real results and fixtures.")
-if st.button(f"⬇️ Get latest data for {names[league]}", use_container_width=True):
-    with st.spinner("Downloading (the first time takes a few minutes; please keep this page open)..."):
-        reports = Pipeline(HttpClient(), seasons=default_seasons(4)).run([league])
-    rep = reports[league]
-    if rep.mode == "failed":
-        st.error("Couldn't get data: " + "; ".join(rep.warnings[:3]))
-    else:
-        st.success("Data updated.")
-        for w in rep.warnings[:4]:
+job = SHARED["jobs"].get(league)
+running = bool(job and job["running"])
+if st.button(f"⬇️ Get latest data for {names[league]}", use_container_width=True, disabled=running):
+    start_download(league)
+    st.rerun()
+if job:
+    if running:
+        st.info(f"Downloading in the background ({int(time.time() - job['started'])}s so far). "
+                "You can lock your phone; come back and it'll carry on.")
+        for line in job["log"][-6:]:
+            st.caption(line)
+    elif job["result"] and time.time() - job["finished"] < 600:
+        res = job["result"]
+        if res["mode"] == "failed":
+            st.error("Couldn't get data. Details:")
+        else:
+            st.success(f"Data updated: {res['sources']}")
+        for w in res["warnings"][:6]:
             st.caption(f"⚠️ {w}")
-        st.session_state.version += 1
-        st.rerun()
 
 fx, _ = safe(core.fixtures, league, days=45)
 fixtures = pd.DataFrame(fx["fixtures"]) if fx else pd.DataFrame()
@@ -267,3 +322,8 @@ with tab_more:
         if "market" in bt["metrics"]:
             line += f" (bookmakers {bt['metrics']['market']['1x2']['log_loss']:.3f}, lower is better)"
         st.caption(line)
+
+
+if running:
+    time.sleep(4)
+    st.rerun()
