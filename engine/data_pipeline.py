@@ -93,7 +93,7 @@ FDORG_MATCHES_URL = "https://api.football-data.org/v4/competitions/{code}/matche
 FDORG_TEAMS_URL = "https://api.football-data.org/v4/competitions/{code}/teams?season={season}"
 OPENFOOTBALL_JSON_URL = "https://raw.githubusercontent.com/openfootball/football.json/master/{season}/{stem}.json"
 OPENFOOTBALL_CL_URL = "https://raw.githubusercontent.com/openfootball/champions-league/master/{season}/cl.txt"
-CLUBELO_URL = "http://api.clubelo.com/{day}"
+CLUBELO_URL = "https://api.clubelo.com/{day}"
 
 HOST_MIN_INTERVAL: Dict[str, float] = {
     "www.football-data.co.uk": 1.5,
@@ -218,6 +218,7 @@ class HttpClient:
         self.force = force
         self.min_interval = {**HOST_MIN_INTERVAL, **dict(min_interval or {})}
         self._last: Dict[str, float] = {}
+        self._dead: set = set()                    # hosts that failed to connect this run
         self._lock = threading.Lock()
         self.stats = {"network": 0, "cache": 0, "stale": 0, "failed": 0}
         self.session = None
@@ -275,13 +276,18 @@ class HttpClient:
             return None
 
         host = urlparse(url).netloc
+        if host in self._dead:
+            return path.read_text(encoding="utf-8") if path.exists() else None
         delay = 2.0
+        connect_failures = 0
         for attempt in range(self.retries + 1):
             self._throttle(host)
             try:
                 resp = self.session.get(url, headers=dict(headers or {}), timeout=self.timeout)
             except requests.RequestException as exc:
-                log.warning("%s: %s (attempt %d/%d)", host, exc, attempt + 1, self.retries + 1)
+                log.warning("%s: %s (attempt %d/%d)", host, str(exc)[:120], attempt + 1, self.retries + 1)
+                if isinstance(exc, (requests.ConnectionError, requests.Timeout)):
+                    connect_failures += 1
                 if attempt < self.retries:
                     time.sleep(delay)
                     delay *= 2
@@ -304,6 +310,9 @@ class HttpClient:
             log.info("%s returned %d for %s", host, resp.status_code, url)
             break
 
+        if connect_failures > self.retries:
+            self._dead.add(host)
+            log.warning("%s is not reachable: skipping it for the rest of this update", host)
         if path.exists():
             self.stats["stale"] += 1
             log.warning("Using stale cached copy of %s", url)
