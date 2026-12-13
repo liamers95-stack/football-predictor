@@ -1,0 +1,26 @@
+{
+  "league": "CHAMP",
+  "name": "English Championship",
+  "mode": "sample",
+  "built_at": "2026-12-13T15:33:21",
+  "seasons": [
+    "2023-24",
+    "2024-25",
+    "2025-26",
+    "2026-27"
+  ],
+  "n_matches": 1320,
+  "n_continental": 0,
+  "first_date": "2023-08-05",
+  "last_result": "2026-12-05",
+  "xg_coverage": 0.0,
+  "n_fixtures": 40,
+  "n_elo_seeds": 20,
+  "sources": {},
+  "warnings": [
+    "Synthetic sample data: invented teams and results for offline testing."
+  ],
+  "name_map": {},
+  "unmatched": [],
+  "api_key_used": false
+}
